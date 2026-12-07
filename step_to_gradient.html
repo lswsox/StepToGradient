@@ -47,6 +47,7 @@ button:hover{background:#343a44}
 button.primary{background:var(--acc);border-color:var(--acc);color:#07121f;font-weight:600}
 button.x{padding:2px 8px}
 label{cursor:pointer}
+.btns{display:flex;gap:6px;flex-wrap:wrap}
 .opt{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:8px 0}
 .opt input[type=range]{flex:1}
 .opt .v{width:46px;text-align:right;color:var(--dim)}
@@ -84,9 +85,10 @@ th{color:var(--dim);font-weight:500}
       <div id="drop" data-i="drop">여기에 이미지를 드래그 앤 드롭<br>또는 클릭해서 선택 (여러 장)</div>
       <input id="file" type="file" accept="image/*" multiple hidden>
       <div id="loadMsg" class="warn" style="margin-top:6px"></div>
+      <div class="btns" style="margin-top:10px"><button id="reload" data-i="reload" data-t="reloadTip" disabled>↻ 다시 불러오기</button><button id="clear" data-i="clear">전체 삭제</button></div>
+      <div id="reloadMsg" style="margin-top:6px"></div>
       <div class="opt" style="margin-top:10px">
         <label><input type="checkbox" id="auto" checked> <span data-i="autoLabel">Auto 임계값 (균등 분배)</span></label>
-        <button id="clear" data-i="clear">전체 삭제</button>
       </div>
       <div class="opt"><span data-i="method">임계값 부여 방식</span>
         <select id="method">
@@ -159,6 +161,9 @@ const I18N={
   noteArea:'Auto: 흰 영역이 넓은 이미지부터 낮은 임계값을 배정합니다. (N장 → 1/255, 1/N, 2/N, …, (N-1)/N)',
   noteName:'Auto: 파일명 순으로 낮은 임계값부터 배정합니다. (N장 → 1/255, 1/N, 2/N, …, (N-1)/N)',
   noteNameDesc:'Auto: 파일명 역순으로 낮은 임계값부터 배정합니다. (N장 → 1/255, 1/N, 2/N, …, (N-1)/N)',
+  reload:'↻ 다시 불러오기', reloadTip:'원본 파일을 다시 읽어 수정한 이미지를 반영합니다 (임계값·순서는 유지)', reloading:'다시 불러오는 중…',
+  reloadDone:'다시 불러오기: {c}장 갱신, {u}장 변경 없음',
+  reloadFail:'다시 불러오지 못한 파일: {n} — 원본 파일을 읽을 수 없습니다(이동·삭제, 접근 권한, 또는 브라우저 제한). 해당 이미지를 다시 추가해 주세요.',
   noteOrder:'Auto: 목록을 마우스로 드래그해 순서를 정하면, 위에서부터 낮은 임계값을 배정합니다. 임계값은 자리에 고정되고 이미지만 바뀝니다. (N장 → 1/255, 1/N, 2/N, …, (N-1)/N)',
   dragTitle:'드래그해서 순서 변경',
   outSize:'저장 크기: {w}×{h}px', outOrig:' (원본 {w}×{h})',
@@ -185,6 +190,9 @@ const I18N={
   noteArea:'Auto: the image with the largest white area gets the lowest threshold. (N images → 1/255, 1/N, 2/N, …, (N-1)/N)',
   noteName:'Auto: thresholds are assigned from lowest to highest in filename order. (N images → 1/255, 1/N, 2/N, …, (N-1)/N)',
   noteNameDesc:'Auto: thresholds are assigned from lowest to highest in reverse filename order. (N images → 1/255, 1/N, 2/N, …, (N-1)/N)',
+  reload:'↻ Reload', reloadTip:'Re-read the source files to apply your edits (thresholds and order are kept)', reloading:'Reloading…',
+  reloadDone:'Reload: {c} updated, {u} unchanged',
+  reloadFail:'Could not reload: {n} — the source file cannot be read (moved/deleted, no permission, or a browser limitation). Please add the image again.',
   noteOrder:'Auto: drag the list with the mouse to set the order; thresholds are assigned from lowest at the top. Thresholds stay in place and only the images move. (N images → 1/255, 1/N, 2/N, …, (N-1)/N)',
   dragTitle:'Drag to reorder',
   outSize:'Output size: {w}×{h}px', outOrig:' (source {w}×{h})',
@@ -209,15 +217,16 @@ function detectLang(){ // 저장된 선택 > 시간대/브라우저 언어로 �
 function applyLang(){
   document.documentElement.lang=LANG;
   document.querySelectorAll('[data-i]').forEach(el=>{el.innerHTML=t(el.dataset.i);});
+  document.querySelectorAll('[data-t]').forEach(el=>{el.title=t(el.dataset.t);});
   $('#play').textContent=t(playing?'stop':'play');
   $('#lang').value=LANG;
-  updateAutoNote(); updateOutSize(); showLoadMsg();
+  updateAutoNote(); updateOutSize(); showLoadMsg(); showReloadMsg();
   if(items.length){ renderList(); scheduleRender(); }
   else $('#chk').innerHTML=`<tr><td class="note">${t('addImgs')}</td></tr>`;
 }
 
 
-let manualOrder=[], prevMethod='area', dragId=null;
+let manualOrder=[], prevMethod='area', dragId=null, reloading=false, reloadRes=null;
 let items=[], nextId=1, prepGen=0, prepRunning=false, loadFails=[], refW=0, refH=0, lastG=null, lastW=0, lastH=0, lastOut=null, outW=0, outH=0, infoExtra='', renderToken=0, renderTimer=null;
 
 /* ---------- Euclidean distance transform (Felzenszwalb) ---------- */
@@ -320,16 +329,53 @@ async function encodePNG(G,w,h,bits){
 }
 
 /* ---------- image loading / preparation ---------- */
-async function addFiles(files){
-  const failed=[];
-  for(const f of files){
+// handles: File System Access API 핸들(Chrome/Edge). 있으면 파일이 디스크에서 바뀌어도 다시 읽을 수 있다.
+async function addFiles(files,handles=[]){
+  const failed=[]; reloadRes=null; showReloadMsg();
+  for(let i=0;i<files.length;i++){
+    const f=files[i];
     try{
       const bmp=await createImageBitmap(f); // TGA/PSD/EXR 등 브라우저가 해석 못하는 파일은 여기서 실패
-      items.push({id:nextId++,name:f.name,bmp,t:0.5,mw:0,mh:0,mask:null,sdf:null,area:0,thumb:''});
+      items.push({id:nextId++,name:f.name,bmp,t:0.5,mw:0,mh:0,mask:null,sdf:null,area:0,thumb:'',file:f,handle:handles[i]||null,stamp:f.lastModified+':'+f.size});
     }catch(e){ failed.push(f.name); }
   }
   loadFails=failed; showLoadMsg();
   await prepare();
+}
+/* ---------- reload (원본 파일을 다시 읽어 수정한 이미지 반영) ---------- */
+function showReloadMsg(){
+  const el=$('#reloadMsg'); if(!reloadRes){el.innerHTML='';return;}
+  el.innerHTML=(reloadRes.c+reloadRes.u?`<div class="note">↻ ${t('reloadDone',{c:reloadRes.c,u:reloadRes.u})}</div>`:'')
+    +(reloadRes.failed.length?`<div class="warn">⚠ ${esc(t('reloadFail',{n:reloadRes.failed.join(', ')}))}</div>`:'');
+}
+async function reloadAll(){
+  if(reloading||!items.length) return;
+  reloading=true; $('#reload').disabled=true;
+  const list=items.slice(), fresh=new Map(), failed=[]; let same=0;
+  $('#status').textContent=t('reloading');
+  for(const it of list){ // 먼저 모두 읽고(비동기), 성공한 것만 한 번에 교체(동기)한다
+    try{
+      let f;
+      if(it.handle){
+        if(it.handle.queryPermission && await it.handle.queryPermission({mode:'read'})!=='granted'){
+          if(await it.handle.requestPermission({mode:'read'})!=='granted') throw new Error('permission');
+        }
+        f=await it.handle.getFile();
+        if(f.lastModified+':'+f.size===it.stamp){ same++; continue; } // 변경 없음 → 재분석 생략
+      }else f=it.file; // 핸들이 없는 브라우저: 파일이 바뀌었으면 읽기가 실패한다
+      fresh.set(it,{bmp:await createImageBitmap(f),f});
+    }catch(e){ failed.push(it.name); }
+  }
+  let c=0;
+  for(const [it,{bmp,f}] of fresh){
+    if(!items.includes(it)){ try{bmp.close();}catch(_){} continue; } // 읽는 동안 삭제된 항목
+    try{it.bmp.close();}catch(_){}
+    Object.assign(it,{bmp,file:f,name:f.name,stamp:f.lastModified+':'+f.size,mask:null,sdf:null,mw:0,mh:0,area:0,thumb:''});
+    c++;
+  }
+  reloading=false; $('#status').textContent='';
+  reloadRes={c,u:same,failed}; showReloadMsg();
+  if(c) await prepare(); else renderList();
 }
 function showLoadMsg(){ $('#loadMsg').innerHTML=loadFails.length?'⚠ '+esc(t('loadFail',{n:loadFails.join(', ')})):''; }
 
@@ -441,7 +487,7 @@ function updateAutoNote(){
 
 /* ---------- list UI ---------- */
 function renderList(){
-  const el=$('#list'); el.innerHTML='';
+  const el=$('#list'); el.innerHTML=''; $('#reload').disabled=reloading||!items.length;
   const auto=$('#auto').checked, order=computeOrder(), tmap=new Map(order.map(o=>[o.item.id,o.t]));
   const canDrag=auto&&$('#method').value==='manual';
   for(const {item:it} of order){
@@ -481,10 +527,11 @@ function dropSide(row,e){ const r=row.getBoundingClientRect(); return e.clientY<
   L.addEventListener('drop',e=>{
     if(dragId===null) return;
     e.preventDefault(); e.stopPropagation();
-    const row=e.target.closest('.item'); clearDropMarks();
-    if(!row||+row.dataset.id===dragId) return;
-    const ids=manualOrder.filter(id=>id!==dragId), tid=+row.dataset.id;
-    ids.splice(ids.indexOf(tid)+(dropSide(row,e)==='after'?1:0),0,dragId);
+    const row=e.target.closest('.item'), id=dragId; clearDropMarks();
+    dragId=null; // 목록이 다시 그려지면 끌던 행이 사라져 dragend 가 오지 않으므로 여기서 바로 해제
+    if(!row||+row.dataset.id===id) return;
+    const ids=manualOrder.filter(x=>x!==id), tid=+row.dataset.id;
+    ids.splice(ids.indexOf(tid)+(dropSide(row,e)==='after'?1:0),0,id);
     manualOrder=ids; renderList(); scheduleRender();
   });
   L.addEventListener('dragend',()=>{ dragId=null; clearDropMarks(); for(const n of L.children) n.classList.remove('dragging'); });
@@ -605,13 +652,29 @@ function drawTest(){
 
 /* ---------- events ---------- */
 const drop=$('#drop'), fileIn=$('#file');
-drop.addEventListener('click',()=>fileIn.click());
+drop.addEventListener('click',async()=>{
+  if(window.showOpenFilePicker){ // 핸들을 얻을 수 있으면 사용 (다시 불러오기 가능). 실패/미지원이면 기존 input 방식
+    try{
+      const hs=await window.showOpenFilePicker({multiple:true,types:[{description:'Images',accept:{'image/*':['.png','.jpg','.jpeg','.webp','.bmp','.gif']}}]});
+      await addFiles(await Promise.all(hs.map(h=>h.getFile())),hs); return;
+    }catch(e){ if(e&&e.name==='AbortError') return; }
+  }
+  fileIn.click();
+});
+function dropFiles(dt){ // 드롭 이벤트 안에서 동기적으로 호출: 이후에는 dataTransfer 가 무효가 된다
+  const pairs=[...dt.items].filter(i=>i.kind==='file').map(i=>({
+    f:i.getAsFile(),
+    h:i.getAsFileSystemHandle?i.getAsFileSystemHandle().then(h=>h&&h.kind==='file'?h:null,()=>null):Promise.resolve(null)
+  })).filter(x=>x.f);
+  Promise.all(pairs.map(x=>x.h)).then(hs=>addFiles(pairs.map(x=>x.f),hs));
+}
 fileIn.addEventListener('change',async e=>{await addFiles([...e.target.files]);fileIn.value='';});
-['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();if(dragId===null)drop.classList.add('over');}));
+const hasFiles=dt=>!!dt&&[...(dt.types||[])].includes('Files'); // 목록 내부 드래그와 외부 파일 드래그 구분
+['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();if(hasFiles(e.dataTransfer))drop.classList.add('over');}));
 ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over');}));
-drop.addEventListener('drop',e=>{if(dragId===null)addFiles([...e.dataTransfer.files]);});
+drop.addEventListener('drop',e=>{if(hasFiles(e.dataTransfer))dropFiles(e.dataTransfer);});
 window.addEventListener('dragover',e=>e.preventDefault());
-window.addEventListener('drop',e=>{e.preventDefault(); if(dragId===null&&!drop.contains(e.target)) addFiles([...e.dataTransfer.files]);});
+window.addEventListener('drop',e=>{e.preventDefault(); if(hasFiles(e.dataTransfer)&&!drop.contains(e.target)) dropFiles(e.dataTransfer);});
 
 $('#auto').addEventListener('change',()=>{
   if(!$('#auto').checked){ // 수동 전환 시 현재 Auto 값을 초기값으로 복사
@@ -627,7 +690,8 @@ $('#method').addEventListener('change',()=>{
   prevMethod=m; updateAutoNote(); renderList(); scheduleRender();
 });
 updateAutoNote();
-$('#clear').addEventListener('click',async()=>{for(const it of items){try{it.bmp.close();}catch(_){}} items=[]; loadFails=[]; showLoadMsg(); await prepare();});
+$('#clear').addEventListener('click',async()=>{for(const it of items){try{it.bmp.close();}catch(_){}} items=[]; loadFails=[]; reloadRes=null; showLoadMsg(); showReloadMsg(); await prepare();});
+$('#reload').addEventListener('click',reloadAll);
 $('#scale').addEventListener('input',()=>{updateOutSize();clearTimeout(scaleTimer);scaleTimer=setTimeout(applyScale,400);});
 $('#scale').addEventListener('change',()=>{
   clearTimeout(scaleTimer);
